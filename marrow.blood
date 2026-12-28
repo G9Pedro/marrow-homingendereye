@@ -1,0 +1,21 @@
+// Unofficial Marrow port of Homing Ender Eye (MIT).
+// Not made by, endorsed by, or affiliated with the upstream author.
+Mod {
+    id: "homingendereye"
+    name: "Homing Ender Eye (Unofficial Marrow Port)"
+    version: "0.0.1"
+    description: "Ender eyes that break come back in an end portal frame near you. Unofficial Marrow port of Homing Ender Eye."
+    side: .Server
+    sdk: "^0.3.18"
+    mc: ["26.4.1"]
+    license: "MIT"
+    authors: ["G9Pedro", "MarbleGate (upstream)"]
+    icon: "assets/homingendereye/icon.png"
+    repo: "https://github.com/G9Pedro/marrow-homingendereye"
+    homepage: "https://github.com/G9Pedro/marrow-homingendereye"
+    issues: "https://github.com/G9Pedro/marrow-homingendereye/issues"
+    caps: [.WorldRead, .WorldWrite, .Save]
+    hooks: [.EntityTrack, .ServerTick, .WorldLoad, .WorldSave, .ConfigReload, .Shutdown]
+    has_config_screen: true
+    deps: []
+}

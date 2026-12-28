@@ -1,0 +1,172 @@
+namespace homingendereye
+
+priv const ME: u32 = 7u32
+priv const YOU: u32 = 8u32
+priv const PORTAL: u32 = 20u32
+
+priv fn v(x: f64, y: f64, z: f64) -> marrow.Vec3d { marrow.Vec3d { x: x, y: y, z: z } }
+
+/// Two players far apart, with the frame states known.
+priv fn world() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let sim = marrow.sim_new()
+    let a = marrow.sim_add_player(sim, ME, 0i32, v(0.5f64, 64.0f64, 0.5f64))
+    let b = marrow.sim_add_player(sim, YOU, 0i32, v(1000.5f64, 64.0f64, 0.5f64))
+    marrow.sim_set_entity_uuid(sim, a, .Some((1u64, 7u64)))
+    marrow.sim_set_entity_uuid(sim, b, .Some((1u64, 8u64)))
+    let boxes: [f32; 0] = []
+    for i in 0u64..4u64 {
+        marrow.sim_register_block_state(sim, 10u32 + i.to_u32(), "minecraft:end_portal_frame[eye=false,facing=${FACINGS[i]}]", i == 0u64, 0u32, -1.0f32, boxes)
+        marrow.sim_register_block_state(sim, 14u32 + i.to_u32(), "minecraft:end_portal_frame[eye=true,facing=${FACINGS[i]}]", false, 0u32, -1.0f32, boxes)
+    }
+    // get_blocks only reads loaded chunks.
+    marrow.sim_set_chunks_loaded(sim, 0i32, -6i32, -6i32, 6i32, 6i32, true)
+    marrow.sim_set_chunks_loaded(sim, 0i32, 56i32, -6i32, 68i32, 6i32, true)
+    marrow.sim_register_block_state(sim, PORTAL, "minecraft:end_portal", true, 0u32, -1.0f32, boxes)
+    sim
+}
+
+priv fn ticks(n: u32) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    for _ in 0u32..n {
+        on_server_tick()
+    }
+}
+
+/// An eye thrown by `pid` standing at `x`, flying until `life` ticks have passed.
+priv fn throw(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, pid: u32, x: f64, life: u32) -> ai.EntityId needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let eye = marrow.sim_add_entity(s, "minecraft:eye_of_ender", 0i32, v(x, 64.9f64, 0.5f64), 0.1f32, 0.25f32, 1.0f32)
+    on_entity_track(marrow.EntityTrackEvent {
+        entity: eye, entity_type_hash: marrow.channel_hash("minecraft:eye_of_ender"), watcher_player_id: pid, started: true, dim: 0i32,
+        uuid_hi: 2u64, uuid_lo: eye.bits, pos: v(x, 64.9f64, 0.5f64), is_living: false, is_player: false
+    })
+    ticks(1u32)
+    // It climbs away from the thrower.
+    assert marrow.WorldWrite.entity_set_pose(eye, x + 8.0f64, 72.0f64, 0.5f64, 0.0f32, 0.0f32)
+    ticks(life - 1u32)
+    eye
+}
+
+priv fn break_eye(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, pid: u32, x: f64) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let eye = throw(s, pid, x, 80u32)
+    assert marrow.WorldWrite.entity_despawn(eye)
+    ticks(1u32)
+}
+
+priv fn empty(x: i32, z: i32, facing: u32) needs { marrow.WorldWrite } {
+    marrow.WorldWrite.set_block(0i32, x, 40i32, z, 10u32 + facing)
+}
+
+priv fn filled(x: i32, z: i32) -> bool needs { marrow.WorldRead } {
+    marrow.WorldRead.get_block(0i32, x, 40i32, z) >= 14u32
+}
+
+test "a broken eye comes back in one frame near a player" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        empty(5i32, 0i32, 0u32)
+        empty(6i32, 0i32, 0u32)
+        empty(100i32, 0i32, 0u32)
+        break_eye(s, ME, 0.5f64)
+        ticks(150u32)
+        // One eye fills one frame, not every frame around.
+        assert filled(5i32, 0i32) != filled(6i32, 0i32)
+        assert !filled(100i32, 0i32)
+        ticks(150u32)
+        assert filled(5i32, 0i32) != filled(6i32, 0i32)
+        on_shutdown()
+    }
+}
+
+test "an eye that drops, is lost early or has no thrower does not come back" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        empty(5i32, 0i32, 0u32)
+        // Removed long before it could break.
+        let early = throw(s, ME, 0.5f64, 20u32)
+        assert marrow.WorldWrite.entity_despawn(early)
+        ticks(1u32)
+        // Drops its item.
+        let eye = throw(s, ME, 0.5f64, 80u32)
+        assert marrow.WorldWrite.entity_despawn(eye)
+        let item = marrow.sim_add_entity(s, "minecraft:item", 0i32, v(8.5f64, 72.0f64, 0.5f64), 0.1f32, 0.25f32, 1.0f32)
+        let d = marrow.entity_details_empty()
+        d.type_hash = marrow.channel_hash("minecraft:item")
+        marrow.sim_set_entity_details(s, item, .Some(d))
+        let stack = marrow.stack_handle_empty()
+        stack.key.bits = marrow.channel_hash("minecraft:ender_eye")
+        stack.amount = 1i64
+        marrow.sim_set_entity_item(s, item, 0u8, stack)
+        ticks(1u32)
+        // Nobody stands where it appears.
+        break_eye(s, ME, 40.0f64)
+        ticks(250u32)
+        assert !filled(5i32, 0i32)
+        on_shutdown()
+    }
+}
+
+test "in individual mode only the thrower's frames take the eye, and a chance of zero gives none" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        marrow.Save.cfg_set("homingendereye.$INDIVIDUAL", "true")
+        marrow.Save.cfg_set("homingendereye.$PROBABILITY", "0")
+        empty(5i32, 0i32, 0u32)
+        empty(1005i32, 0i32, 0u32)
+        break_eye(s, YOU, 1000.5f64)
+        ticks(150u32)
+        assert !filled(1005i32, 0i32)
+        marrow.Save.cfg_set("homingendereye.$PROBABILITY", "100")
+        on_config_reload()
+        break_eye(s, YOU, 1000.5f64)
+        ticks(150u32)
+        assert filled(1005i32, 0i32) && !filled(5i32, 0i32)
+        on_shutdown()
+    }
+}
+
+test "the last eye of a ring opens the portal" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        // Twelve frames around (10, 40, 10), all but one filled.
+        for k in [-1i32, 0i32, 1i32] {
+            marrow.WorldWrite.set_block(0i32, 10i32 + k, 40i32, 8i32, 15u32)
+            marrow.WorldWrite.set_block(0i32, 10i32 + k, 40i32, 12i32, 14u32)
+            marrow.WorldWrite.set_block(0i32, 8i32, 40i32, 10i32 + k, 17u32)
+            marrow.WorldWrite.set_block(0i32, 12i32, 40i32, 10i32 + k, 16u32)
+        }
+        empty(11i32, 8i32, 1u32)
+        break_eye(s, ME, 0.5f64)
+        ticks(150u32)
+        assert marrow.WorldRead.get_block(0i32, 11i32, 40i32, 8i32) == 15u32
+        for ox in [-1i32, 0i32, 1i32] {
+            for oz in [-1i32, 0i32, 1i32] {
+                assert marrow.WorldRead.get_block(0i32, 10i32 + ox, 40i32, 10i32 + oz) == PORTAL
+            }
+        }
+        on_shutdown()
+    }
+}
+
+test "waiting eyes are saved, and a save that cannot be read is never written over" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        on_world_load()
+        break_eye(s, ME, 0.5f64)
+        on_world_load()
+        empty(5i32, 0i32, 0u32)
+        ticks(150u32)
+        assert filled(5i32, 0i32)
+        let bad: [u8; 3] = [9u8, 9u8, 9u8]
+        assert marrow.Save.save_blob(key(), bad)
+        on_world_load()
+        break_eye(s, ME, 0.5f64)
+        on_world_save()
+        let out: [u8; 8] = [0u8; 8]
+        assert marrow.Save.load_blob(key(), mut out) == 3i64 && out[0u64] == 9u8
+        on_shutdown()
+    }
+}

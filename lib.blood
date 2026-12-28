@@ -1,0 +1,479 @@
+namespace homingendereye
+
+// An ender eye that breaks comes back in an end portal frame near its thrower. Written new in Blood
+// after the behaviour of MarbleGateKeeper/HomingEnderEye (MIT).
+
+priv const MOD_ID: str = "homingendereye"
+/// The option that gives every player their own count.
+pub const INDIVIDUAL: str = "INDIVIDUAL_MODE"
+/// The option for the chance, in percent, that a broken eye comes back.
+pub const PROBABILITY: str = "WARPING_PROBABILITY"
+
+priv const VERSION: u8 = 1u8
+priv const MAX_OWNERS: u32 = 4096u32
+priv const MAX_EYES: u64 = 256u64
+/// An eye breaks after 81 ticks. One that goes much sooner was killed or unloaded.
+priv const BREAK_AGE: u32 = 70u32
+priv const RADIUS: i32 = 64i32
+/// Stands for a block state the game does not know.
+priv const NO_STATE: u32 = 0xFFFF_FFFEu32
+priv const SCAN_PERIOD: u64 = 100u64
+priv const SECTIONS_PER_TICK: u32 = 8u32
+priv const FACINGS: [str; 4] = ["north", "south", "west", "east"]
+
+/// Upstream's two options.
+pub fn config_schema() -> content.CfgSchema {
+    let s: content.CfgSchema = content.CfgSchema.for_mod(MOD_ID)
+    content.CfgSchema.add(mut s, content.CfgField.flag(INDIVIDUAL, false).server())
+    content.CfgSchema.add(mut s, content.CfgField.int(PROBABILITY, 0i64, 100i64, 100i64).server())
+    for i in 0u64..s.fields.len() {
+        let key: str = s.fields[i].key.clone()
+        s.fields[i].label = "text.autoconfig.homing_ender_eye.option.$key"
+    }
+    s
+}
+
+@derive(Copy)
+struct Eye {
+    entity: u64
+    hi: u64
+    lo: u64
+    age: u32
+    pos: marrow.Vec3d
+}
+
+@derive(Copy)
+struct Owed {
+    hi: u64
+    lo: u64
+    count: u32
+}
+
+@derive(Copy)
+struct Scan {
+    player: u32
+    next: u32
+}
+
+/// The server state of one world.
+pub struct Server {
+    priv individual: bool
+    priv chance: u64
+    priv stale: bool
+    priv loaded: bool
+    priv unreadable: bool
+    priv dirty: bool
+    priv shared: u32
+    priv owed: Vec<Owed>
+    priv eyes: Vec<Eye>
+    priv scans: Vec<Scan>
+    priv tick: u64
+    priv cells: Vec<u32>
+}
+
+priv fn Server.new() -> Server {
+    Server {
+        individual: false
+        chance: 100u64
+        stale: true
+        loaded: false
+        unreadable: false
+        dirty: false
+        shared: 0u32
+        owed: Vec.new<Owed>()
+        eyes: Vec.new<Eye>()
+        scans: Vec.new<Scan>()
+        tick: 0u64
+        cells: Vec.new<u32>()
+    }
+}
+
+priv fn claim() -> Option<marrow.StateLease<std.Box<Server>>> needs { marrow.Core } {
+    marrow.state_claim_server<std.Box<Server>>(|| std.Box.new<Server>(Server.new()))
+}
+
+priv fn key() -> u64 { marrow.channel_hash("homingendereye:eyes") }
+
+priv fn encode(s: Server) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(9u64 + s.owed.len() * 20u64)
+    w.push_u8(VERSION)
+    w.push_u32_le(s.shared)
+    w.push_u32_le(s.owed.len().to_u32())
+    for i in 0u64..s.owed.len() {
+        w.push_u64_le(s.owed[i].hi)
+        w.push_u64_le(s.owed[i].lo)
+        w.push_u32_le(s.owed[i].count)
+    }
+    w.into_vec()
+}
+
+priv fn decode(mut s: Server, bytes: [u8]) -> bool {
+    let r: prim.ByteReader = prim.ByteReader.new(bytes)
+    if !(r.read_u8() is .Some(v)) || v != VERSION { return false }
+    let .Some(shared) = r.read_u32_le() else { return false }
+    let .Some(n) = r.read_u32_le() else { return false }
+    if n > MAX_OWNERS { return false }
+    let owed: Vec<Owed> = Vec.new<Owed>()
+    for _ in 0u32..n {
+        let .Some(hi) = r.read_u64_le() else { return false }
+        let .Some(lo) = r.read_u64_le() else { return false }
+        let .Some(count) = r.read_u32_le() else { return false }
+        owed.push(Owed { hi, lo, count })
+    }
+    // Eyes that broke while the save could not be read yet are added to what it holds.
+    s.shared = std.u32.saturating_add(shared, s.shared)
+    let early: Vec<Owed> = std.mem.replace<Vec<Owed>>(mut s.owed, move owed)
+    for i in 0u64..early.len() {
+        add(mut s.owed, early[i].hi, early[i].lo, early[i].count)
+    }
+    true
+}
+
+/// Reads the counts once, as soon as the world's save can be read.
+priv fn ensure_loaded(mut s: Server) needs { marrow.Core, marrow.Save } {
+    if s.loaded || s.unreadable { return }
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.Save.load_blob(key(), mut empty)
+    if total == -1i64 {
+        s.loaded = true
+        return
+    }
+    if total >= 0i64 && total <= 9i64 + MAX_OWNERS.to_i64() * 20i64 {
+        let buf: Vec<u8> = Vec.new<u8>()
+        for _ in 0i64..total { buf.push(0u8) }
+        if marrow.Save.load_blob(key(), mut buf.view_of_mut()) == total && decode(mut s, buf.view_of()) {
+            s.loaded = true
+            return
+        }
+    }
+    s.unreadable = true
+    marrow.Core.log(marrow.LogLevel.Warn, "homingendereye: the saved eye counts cannot be read and are kept as they are")
+}
+
+priv fn save(mut s: Server) needs { marrow.Save } {
+    if !s.loaded { return }
+    let bytes: Vec<u8> = encode(s)
+    s.dirty = !marrow.Save.save_blob(key(), bytes.view_of())
+    if s.dirty { marrow.Save.mark_dirty() }
+}
+
+priv fn read_options(mut s: Server) needs { marrow.Core } {
+    s.stale = false
+    let schema: content.CfgSchema = config_schema()
+    let store: content.CfgStore = marrow.cfg_read(schema, MOD_ID)
+    s.individual = content.CfgStore.get_bool(store, schema, INDIVIDUAL) ?? false
+    s.chance = (content.CfgStore.get_int(store, schema, PROBABILITY) ?? 100i64).to_u64()
+}
+
+priv fn add(mut owed: Vec<Owed>, hi: u64, lo: u64, count: u32) {
+    for i in 0u64..owed.len() {
+        if owed[i].hi == hi && owed[i].lo == lo {
+            owed[i].count = std.u32.saturating_add(owed[i].count, count)
+            return
+        }
+    }
+    if count > 0u32 && owed.len() < MAX_OWNERS.to_u64() { owed.push(Owed { hi, lo, count }) }
+}
+
+/// How many eyes wait for a frame near the player with this UUID.
+priv fn waiting(s: Server, hi: u64, lo: u64) -> u32 {
+    if !s.individual { return s.shared }
+    for i in 0u64..s.owed.len() {
+        if s.owed[i].hi == hi && s.owed[i].lo == lo { return s.owed[i].count }
+    }
+    0u32
+}
+
+priv fn take_one(mut s: Server, hi: u64, lo: u64) {
+    if !s.individual {
+        if s.shared > 0u32 { s.shared -= 1u32 }
+        return
+    }
+    for i in 0u64..s.owed.len() {
+        if s.owed[i].hi != hi || s.owed[i].lo != lo { continue }
+        if s.owed[i].count > 1u32 {
+            s.owed[i].count -= 1u32
+        } else {
+            let last: Owed = s.owed[s.owed.len() - 1u64]
+            s.owed[i] = last
+            let _ = try { s.owed.pop()? } catch { NotFound => Owed { hi: 0u64, lo: 0u64, count: 0u32 } }
+        }
+        return
+    }
+}
+
+/// An eye of ender appears where its thrower stands: remember who that is.
+pub fn on_entity_track(ev: marrow.EntityTrackEvent) needs { marrow.Core, marrow.WorldRead } {
+    if ev.is_living || !ev.started || ev.dim != 0i32 || ev.entity_type_hash != marrow.channel_hash("minecraft:eye_of_ender") { return }
+    let .Some(player) = marrow.WorldRead.entity_get(marrow.player_entity(ev.watcher_player_id)) else { return }
+    if std.f64.abs(player.pos.x - ev.pos.x) > 1.0f64 || std.f64.abs(player.pos.z - ev.pos.z) > 1.0f64 { return }
+    let .Some((hi, lo)) = marrow.WorldRead.entity_uuid(marrow.player_entity(ev.watcher_player_id)) else { return }
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    if v[0u64].eyes.len() >= MAX_EYES { return }
+    for i in 0u64..v[0u64].eyes.len() {
+        if v[0u64].eyes[i].entity == ev.entity.bits { return }
+    }
+    v[0u64].eyes.push(Eye { entity: ev.entity.bits, hi, lo, age: 0u32, pos: ev.pos })
+}
+
+/// Whether the eye that ended at `pos` left an item, or a player is close enough to have taken it.
+priv fn dropped(pos: marrow.Vec3d) -> bool needs { marrow.WorldRead } {
+    let found: [ai.EntityId; 32] = [ai.ENTITY_NULL; 32]
+    let low: marrow.Vec3d = marrow.Vec3d { x: pos.x - 2.0f64, y: pos.y - 2.0f64, z: pos.z - 2.0f64 }
+    let high: marrow.Vec3d = marrow.Vec3d { x: pos.x + 2.0f64, y: pos.y + 2.0f64, z: pos.z + 2.0f64 }
+    let n: u32 = marrow.WorldRead.entity_query_box(0i32, low, high, mut found)
+    let eye: u64 = marrow.channel_hash("minecraft:ender_eye")
+    for i in 0u32..n {
+        let e: ai.EntityId = found[i.to_u64()]
+        let .Some(details) = marrow.WorldRead.entity_details(e) else { continue }
+        if details.type_hash == marrow.channel_hash("minecraft:item") && details.age <= 5i32 && marrow.WorldRead.entity_item(e, 0u8).key.bits == eye {
+            return true
+        }
+    }
+    let players: [u32; 64] = [0u32; 64]
+    let count: u32 = marrow.WorldRead.player_list(mut players)
+    for i in 0u32..count {
+        let .Some(p) = marrow.WorldRead.entity_get(marrow.player_entity(players[i.to_u64()])) else { continue }
+        let dx: f64 = p.pos.x - pos.x
+        let dy: f64 = p.pos.y + 0.9f64 - pos.y
+        let dz: f64 = p.pos.z - pos.z
+        if p.dim == 0i32 && dx * dx + dy * dy + dz * dz < 2.25f64 { return true }
+    }
+    false
+}
+
+/// Follows the eyes in flight and counts those that broke.
+priv fn follow(mut s: Server) needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+    let rest: Vec<Eye> = Vec.new<Eye>()
+    let changed: bool = false
+    for eye in move std.mem.replace<Vec<Eye>>(mut s.eyes, Vec.new<Eye>()) {
+        let age: u32 = eye.age + 1u32
+        if marrow.WorldRead.entity_get(ai.EntityId { bits: eye.entity }) is .Some(info) {
+            rest.push(Eye { entity: eye.entity, hi: eye.hi, lo: eye.lo, age, pos: info.pos })
+            continue
+        }
+        // A new entity can take a tick to be readable.
+        if age <= 2u32 {
+            rest.push(Eye { entity: eye.entity, hi: eye.hi, lo: eye.lo, age, pos: eye.pos })
+            continue
+        }
+        if age < BREAK_AGE || dropped(eye.pos) { continue }
+        let roll: u64 = std.hash.xxh64(std.text.show<u64>(eye.entity), s.tick) % 100u64
+        if roll >= s.chance { continue }
+        if s.individual {
+            add(mut s.owed, eye.hi, eye.lo, 1u32)
+        } else {
+            s.shared = std.u32.saturating_add(s.shared, 1u32)
+        }
+        changed = true
+    }
+    s.eyes = move rest
+    if changed { save(mut s) }
+}
+
+@derive(Copy)
+struct Frames {
+    empty: [u32; 4]
+    full: [u32; 4]
+}
+
+priv fn frames() -> Frames needs { marrow.WorldRead } {
+    let f: Frames = Frames { empty: [0u32; 4], full: [0u32; 4] }
+    for i in 0u64..4u64 {
+        f.empty[i] = marrow.WorldRead.block_state_id("minecraft:end_portal_frame[eye=false,facing=${FACINGS[i]}]") ?? NO_STATE
+        f.full[i] = marrow.WorldRead.block_state_id("minecraft:end_portal_frame[eye=true,facing=${FACINGS[i]}]") ?? NO_STATE
+    }
+    f
+}
+
+/// A frame filled this tick. The world shows the change only on the next one.
+@derive(Copy)
+struct Filled {
+    x: i32
+    y: i32
+    z: i32
+    facing: u64
+}
+
+priv fn is_filled(filled: Vec<Filled>, x: i32, y: i32, z: i32) -> bool {
+    for i in 0u64..filled.len() {
+        if filled[i].x == x && filled[i].y == y && filled[i].z == z { return true }
+    }
+    false
+}
+
+/// Whether the frame at `(x, y, z)` holds an eye and faces `FACINGS[facing]`.
+priv fn holds(f: Frames, filled: Vec<Filled>, x: i32, y: i32, z: i32, facing: u64) -> bool needs { marrow.WorldRead } {
+    for i in 0u64..filled.len() {
+        if filled[i].x == x && filled[i].y == y && filled[i].z == z { return filled[i].facing == facing }
+    }
+    marrow.WorldRead.get_block(0i32, x, y, z) == f.full[facing]
+}
+
+/// Opens the portal when `frame` completes a ring of twelve, as placing the last eye does.
+priv fn open_portal(f: Frames, filled: Vec<Filled>, frame: Filled) needs { marrow.WorldRead, marrow.WorldWrite } {
+    // The frame looks at the middle of its portal: two blocks ahead, and up to one to the side.
+    let (dx, dz): (i32, i32) = if frame.facing == 0u64 { (0i32, -1i32) } else if frame.facing == 1u64 { (0i32, 1i32) } else if frame.facing == 2u64 { (-1i32, 0i32) } else { (1i32, 0i32) }
+    let y: i32 = frame.y
+    for k in [-1i32, 0i32, 1i32] {
+        let cx: i32 = frame.x + dx * 2i32 + dz * k
+        let cz: i32 = frame.z + dz * 2i32 + dx * k
+        let whole: bool = true
+        for j in [-1i32, 0i32, 1i32] {
+            whole = whole && holds(f, filled, cx + j, y, cz - 2i32, 1u64) && holds(f, filled, cx + j, y, cz + 2i32, 0u64)
+                && holds(f, filled, cx - 2i32, y, cz + j, 3u64) && holds(f, filled, cx + 2i32, y, cz + j, 2u64)
+        }
+        if !whole { continue }
+        let .Some(portal) = marrow.WorldRead.block_state_id("minecraft:end_portal") else { return }
+        for ox in [-1i32, 0i32, 1i32] {
+            for oz in [-1i32, 0i32, 1i32] {
+                marrow.WorldWrite.set_block(0i32, cx + ox, y, cz + oz, portal)
+            }
+        }
+        let at: marrow.Vec3d = marrow.Vec3d { x: cx.to_f64() + 0.5f64, y: y.to_f64() + 0.5f64, z: cz.to_f64() + 0.5f64 }
+        let flags: u16 = marrow.encode_client_sound_flags(marrow.SOUND_SOURCE_BLOCKS, false) ?? 0u16
+        marrow.WorldWrite.play_sound(marrow.channel_hash("minecraft:block.end_portal.spawn"), 0u64, 0i32, at, 4.0f32, 1.0f32, flags)
+        return
+    }
+}
+
+priv fn floor_block(v: f64) -> i32 {
+    std.f64.floor(v).to_i64().to_i32()
+}
+
+/// Looks at the next sections around one player and fills the empty frames found. Returns whether
+/// the whole area has been looked at or nothing waits any more.
+priv fn scan(mut s: Server, index: u64, f: Frames, mut budget: u32, mut filled: Vec<Filled>) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let pid: u32 = s.scans[index].player
+    let me: ai.EntityId = marrow.player_entity(pid)
+    let .Some(player) = marrow.WorldRead.entity_get(me) else { return true }
+    let .Some((hi, lo)) = marrow.WorldRead.entity_uuid(me) else { return true }
+    if player.dim != 0i32 { return true }
+    let px: i32 = floor_block(player.pos.x)
+    let py: i32 = floor_block(player.pos.y)
+    let pz: i32 = floor_block(player.pos.z)
+    let x0: i32 = (px - RADIUS) >> 4i32
+    let y0: i32 = (py - RADIUS) >> 4i32
+    let z0: i32 = (pz - RADIUS) >> 4i32
+    let nx: u32 = (((px + RADIUS) >> 4i32) - x0 + 1i32).to_u32()
+    let ny: u32 = (((py + RADIUS) >> 4i32) - y0 + 1i32).to_u32()
+    let nz: u32 = (((pz + RADIUS) >> 4i32) - z0 + 1i32).to_u32()
+    while s.scans[index].next < nx * ny * nz {
+        if budget == 0u32 { return false }
+        if waiting(s, hi, lo) == 0u32 { return true }
+        let n: u32 = s.scans[index].next
+        s.scans[index].next = n + 1u32
+        let sx: i32 = (x0 + (n % nx).to_i32()) * 16i32
+        let sz: i32 = (z0 + (n / nx % nz).to_i32()) * 16i32
+        let sy: i32 = (y0 + (n / (nx * nz)).to_i32()) * 16i32
+        // Sections wholly outside the sphere cost nothing.
+        let ex: i32 = px - std.num.clamp(px, sx, sx + 15i32)
+        let ey: i32 = py - std.num.clamp(py, sy, sy + 15i32)
+        let ez: i32 = pz - std.num.clamp(pz, sz, sz + 15i32)
+        if ex * ex + ey * ey + ez * ez > RADIUS * RADIUS { continue }
+        budget -= 1u32
+        if marrow.WorldRead.get_blocks(0i32, sx, sy, sz, 16u32, 16u32, 16u32, mut s.cells.view_of_mut()) != 4096u32 { continue }
+        for c in 0u64..4096u64 {
+            let state: u32 = s.cells[c]
+            if state != f.empty[0u64] && state != f.empty[1u64] && state != f.empty[2u64] && state != f.empty[3u64] { continue }
+            let x: i32 = sx + (c % 16u64).to_i64().to_i32()
+            let z: i32 = sz + (c / 16u64 % 16u64).to_i64().to_i32()
+            let y: i32 = sy + (c / 256u64).to_i64().to_i32()
+            let dx: i32 = x - px
+            let dy: i32 = y - py
+            let dz: i32 = z - pz
+            if dx * dx + dy * dy + dz * dz > RADIUS * RADIUS { continue }
+            if waiting(s, hi, lo) == 0u32 { return true }
+            if is_filled(filled, x, y, z) || !marrow.WorldRead.player_may_interact(pid, 0i32, x, y, z) { continue }
+            let facing: u64 = if state == f.empty[0u64] { 0u64 } else if state == f.empty[1u64] { 1u64 } else if state == f.empty[2u64] { 2u64 } else { 3u64 }
+            marrow.WorldWrite.set_block(0i32, x, y, z, f.full[facing])
+            filled.push(Filled { x, y, z, facing })
+            take_one(mut s, hi, lo)
+        }
+    }
+    true
+}
+
+/// Starts a look around every player who has eyes waiting.
+priv fn start_scans(mut s: Server) needs { marrow.WorldRead } {
+    let players: [u32; 64] = [0u32; 64]
+    let count: u32 = marrow.WorldRead.player_list(mut players)
+    for i in 0u32..count {
+        let pid: u32 = players[i.to_u64()]
+        let me: ai.EntityId = marrow.player_entity(pid)
+        let .Some(player) = marrow.WorldRead.entity_get(me) else { continue }
+        let .Some((hi, lo)) = marrow.WorldRead.entity_uuid(me) else { continue }
+        if player.dim != 0i32 || waiting(s, hi, lo) == 0u32 { continue }
+        let running: bool = false
+        for j in 0u64..s.scans.len() {
+            running = running || s.scans[j].player == pid
+        }
+        if !running { s.scans.push(Scan { player: pid, next: 0u32 }) }
+    }
+}
+
+priv fn run_scans(mut s: Server) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let f: Frames = frames()
+    while s.cells.len() < 4096u64 { s.cells.push(0u32) }
+    let budget: u32 = SECTIONS_PER_TICK
+    let filled: Vec<Filled> = Vec.new<Filled>()
+    while !s.scans.is_empty() && budget > 0u32 {
+        if !scan(mut s, 0u64, f, mut budget, mut filled) { break }
+        let rest: Vec<Scan> = Vec.new<Scan>()
+        for i in 1u64..s.scans.len() {
+            rest.push(s.scans[i])
+        }
+        s.scans = move rest
+    }
+    for i in 0u64..filled.len() {
+        open_portal(f, filled, filled[i])
+    }
+    if !filled.is_empty() { save(mut s) }
+}
+
+/// Follows eyes in flight and, every five seconds, looks for frames for those that broke.
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    v[0u64].tick += 1u64
+    ensure_loaded(mut v[0u64])
+    if v[0u64].stale { read_options(mut v[0u64]) }
+    if !v[0u64].eyes.is_empty() { follow(mut v[0u64]) }
+    if v[0u64].tick % SCAN_PERIOD == 0u64 && (v[0u64].shared > 0u32 || !v[0u64].owed.is_empty()) {
+        start_scans(mut v[0u64])
+    }
+    if !v[0u64].scans.is_empty() { run_scans(mut v[0u64]) }
+}
+
+/// A new world: forget the last one and read this one's counts.
+pub fn on_world_load() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    v[0u64] = Server.new()
+    ensure_loaded(mut v[0u64])
+}
+
+/// Writes counts that could not be written before.
+pub fn on_world_save() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    if v[0u64].dirty { save(mut v[0u64]) }
+}
+
+/// The settings were saved: read them again on the next tick.
+pub fn on_config_reload() needs { marrow.Core } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    v[0u64].stale = true
+}
+
+/// Drops the state.
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop_server<std.Box<Server>>()
+}

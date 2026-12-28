@@ -1,0 +1,5 @@
+{
+  "text.autoconfig.homing_ender_eye.option.INDIVIDUAL_MODE": "Individual Mode",
+  "text.autoconfig.homing_ender_eye.option.WARPING_PROBABILITY": "Warping Probability",
+  "config.homingendereye.title": "Homing Ender Eye Setting"
+}
